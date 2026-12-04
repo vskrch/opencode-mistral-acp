@@ -1,0 +1,569 @@
+// The plugin surface (ARCHITECTURE §3.3, §3.7, §7): the two headers the `model.request`
+// hook marks, the retry veto, the session's own directory, the registered model
+// info, and the language model's fail-closed ingress.
+//
+// Nothing here starts Vibe for a request that should not run: every refusal path
+// asserts an empty child log, so "refused before the spawn" is what is measured,
+// not merely that an error part was emitted.
+
+import { describe, expect, test } from "bun:test"
+import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import { Model } from "@opencode/plugin/effect"
+import { Effect, Fiber } from "effect"
+import {
+  AGENT_HEADER,
+  DEFAULT_APPROVAL_MODE,
+  INBOX_EVENTS,
+  KIND_HEADER,
+  PROVIDER_ID,
+  ROUTE_HEADER,
+  SESSION_HEADER,
+  VIBE_COMMANDS,
+  VIBE_NOT_INSTALLED,
+  VIBE_OUTDATED,
+  commandText,
+} from "../src/config.ts"
+import {
+  discoveryFailureLine,
+  modelInfo,
+  modelRequest,
+  placeholders,
+  registerCommands,
+  sessionDirectory,
+  vetRetry,
+  warmAfterRefresh,
+  wireBridge,
+  type CommandDomain,
+  type CommandEntry,
+  type CommandSubmission,
+  type CommandSubmitter,
+  type ModelRequestEvent,
+} from "../src/plugin.ts"
+import { VibeLanguageModel, providerOptions } from "../src/model/language-model.ts"
+import { register } from "../src/runtime/router.ts"
+import { parts, text, userPrompt, harness, waitFor, type Harness } from "./lib/harness.ts"
+
+function event(overrides: Partial<ModelRequestEvent> = {}): ModelRequestEvent {
+  return {
+    sessionID: "session-1",
+    agent: "build",
+    kind: "primary",
+    headers: {},
+    ...overrides,
+  }
+}
+
+/** Runs one request through the language model and collects what it streamed. */
+async function collect(stream: ReadableStream<LanguageModelV3StreamPart>): Promise<LanguageModelV3StreamPart[]> {
+  const list: LanguageModelV3StreamPart[] = []
+  const reader = stream.getReader()
+  for (;;) {
+    const next = await reader.read()
+    if (next.done) return list
+    list.push(next.value)
+  }
+}
+
+/**
+ * A model routed to one harness: the harness's own directory is the generation id,
+ * so a test's runtime is what its headers resolve to and two tests never share one.
+ */
+function instance(h: Harness, model = "test-model"): VibeLanguageModel {
+  register(h.dir, h.sessions)
+  return new VibeLanguageModel(model)
+}
+
+function headers(h: Harness, overrides: Record<string, string | undefined> = {}): Record<string, string> {
+  const base: Record<string, string> = {}
+  for (const [key, value] of Object.entries({
+    [SESSION_HEADER]: "session-1",
+    [KIND_HEADER]: "primary",
+    [AGENT_HEADER]: "build",
+    [ROUTE_HEADER]: h.dir,
+    ...overrides,
+  })) {
+    if (value !== undefined) base[key] = value
+  }
+  return base
+}
+
+async function refused(h: Harness, header: Record<string, string>, prompt: LanguageModelV3Prompt) {
+  const list = await collect((await instance(h).doStream({ prompt, headers: header })).stream)
+  // A refused request still ends: one error part and one finish part.
+  expect(parts(list, "error").length).toBe(1)
+  expect(parts(list, "finish").length).toBe(1)
+  return String(parts(list, "error")[0]?.error)
+}
+
+describe("the model.request handoff", () => {
+  test("the kind, the effective agent and the generation travel as the provider headers", async () => {
+    const request = event({ kind: "title", agent: "plan" })
+    await Effect.runPromise(modelRequest("generation-1")(request))
+    expect(request.headers).toEqual({
+      [KIND_HEADER]: "title",
+      [AGENT_HEADER]: "plan",
+      [ROUTE_HEADER]: "generation-1",
+    })
+  })
+
+  test("the generation is the activation's id, so a cached model resolves the live runtime", async () => {
+    const request = event()
+    await Effect.runPromise(modelRequest("5f0c1d7e")(request))
+    expect(request.headers[ROUTE_HEADER]).toBe("5f0c1d7e")
+  })
+
+  test("no per-request correlation id is written: the session header is core's own", async () => {
+    const request = event()
+    await Effect.runPromise(modelRequest("generation-1")(request))
+    expect(Object.keys(request.headers).sort()).toEqual([AGENT_HEADER, KIND_HEADER, ROUTE_HEADER].sort())
+    expect(Object.keys(request.headers)).not.toContain(SESSION_HEADER)
+  })
+})
+
+describe("the retry veto", () => {
+  test("a Vibe turn is never replayed", async () => {
+    const event: { decision: { retry: boolean; delay?: number } } = { decision: { retry: true, delay: 250 } }
+    await Effect.runPromise(vetRetry()(event))
+    expect(event.decision).toEqual({ retry: false })
+  })
+})
+
+describe("the session's directory", () => {
+  test("the session's own location directory is the child's cwd", () => {
+    expect(sessionDirectory({ location: { directory: "C:/work/project" } }, "session-1")).toBe("C:/work/project")
+  })
+
+  test("a session without a usable location is a refusal, never this process's cwd", () => {
+    for (const session of [
+      undefined,
+      {},
+      { location: {} },
+      { location: { directory: "" } },
+      { location: { directory: 42 } },
+      { location: null },
+    ]) {
+      expect(() => sessionDirectory(session, "session-1")).toThrow(/no location directory/)
+    }
+  })
+})
+
+describe("the registered model", () => {
+  const catalog = { id: "deepseek-v4-1-flash-1017", name: "DeepSeek V4.1 Flash", thinking: ["off", "high"] }
+
+  test("thinking levels become variants, in Vibe's order", () => {
+    const info = modelInfo(catalog) as unknown as {
+      variants: Array<{ id: string; settings: Record<string, string> }>
+    }
+    expect(info.variants.map((variant) => variant.id)).toEqual(["off", "high"])
+    expect(info.variants[1]!.settings).toEqual({ thinking: "high" })
+  })
+
+  test("the approval mode is a per-model setting, defaulting to ask", () => {
+    const info = modelInfo(catalog) as unknown as { settings: Record<string, string> }
+    expect(info.settings.mode).toBe(DEFAULT_APPROVAL_MODE)
+    expect(DEFAULT_APPROVAL_MODE).toBe("ask")
+  })
+
+  test("Default resolves to the strongest level the model advertises", () => {
+    // OpenCode sends no variant for `Default`, so the model's own settings are
+    // what runs; the last advertised level is the strongest, in Vibe's order.
+    for (const [thinking, expected] of [
+      [["off", "low", "high", "max"], "max"],
+      [["off", "high"], "high"],
+      [["low", "medium", "high"], "high"],
+      [["low", "high", "max"], "max"],
+    ] as const) {
+      const info = modelInfo({ ...catalog, thinking: [...thinking] }) as unknown as { settings: Record<string, string> }
+      expect(info.settings.thinking).toBe(expected)
+    }
+  })
+
+  test("a model that advertises no level publishes no default effort", () => {
+    const info = modelInfo({ ...catalog, thinking: [] }) as unknown as { settings: Record<string, string> }
+    expect(info.settings).toEqual({ mode: DEFAULT_APPROVAL_MODE })
+  })
+
+  test("an explicit variant keeps its own level, so a selection is never widened", () => {
+    const info = modelInfo({ ...catalog, thinking: ["off", "high"] }) as unknown as {
+      variants: Array<{ id: string; settings: Record<string, string> }>
+    }
+    expect(info.variants.map((variant) => variant.settings.thinking)).toEqual(["off", "high"])
+  })
+
+  test("the context limit is the catalogue's, or the provider default when it establishes none", () => {
+    const defaults = Model.Info.default(PROVIDER_ID as never, Model.ID.make("deepseek-v4-1-flash-1017"))
+    const known = modelInfo({ ...catalog, context: 1_048_576 }) as unknown as { limit: { context: number; output: number } }
+    expect(known.limit.context).toBe(1_048_576)
+    // Vibe publishes no output cap and generation is its own: a zero here would
+    // read as "no output at all", so OpenCode's default stands.
+    expect(known.limit.output).toBe(defaults.limit.output)
+
+    const unknown = modelInfo(catalog) as unknown as { limit: { context: number } }
+    // `usage_update.size` is Vibe's compaction budget, so it is never a window.
+    expect(unknown.limit.context).toBe(defaults.limit.context)
+  })
+
+  test("the model takes text and runs its own tools", () => {
+    const info = modelInfo(catalog) as unknown as {
+      name: string
+      capabilities: { tools: boolean; input: string[]; output: string[] }
+    }
+    expect(info.name).toBe("DeepSeek V4.1 Flash")
+    expect(info.capabilities.tools).toBe(true)
+    expect(info.capabilities.input).toEqual(["text"])
+    expect(info.capabilities.output).toEqual(["text"])
+  })
+
+  test("image input is advertised only when the runtime advertises it", () => {
+    // The runtime's own `initialize` answer decides this; nothing is assumed. A
+    // model advertised as text-only would otherwise be handed image parts that the
+    // provider then has nowhere to put (ARCHITECTURE §3.2).
+    const withImage = modelInfo(catalog, true) as unknown as { capabilities: { input: string[] } }
+    expect(withImage.capabilities.input).toEqual(["text", "image"])
+    const without = modelInfo(catalog, false) as unknown as { capabilities: { input: string[] } }
+    expect(without.capabilities.input).toEqual(["text"])
+  })
+
+  test("a model the catalogue says is text-only is not advertised as taking images", () => {
+    // The runtime's answer covers every model it serves at once; the catalogue is the
+    // only per-model source. `zai-glm-5-3` reports `capabilities.vision: false` while
+    // its runtime advertises image input, so trusting the runtime alone would promise
+    // a picture to a model that cannot read one.
+    const textOnly = modelInfo({ ...catalog, vision: false }, true) as unknown as {
+      capabilities: { input: string[] }
+    }
+    expect(textOnly.capabilities.input).toEqual(["text"])
+  })
+
+  test("a catalogue silent about the model leaves the runtime's answer standing", () => {
+    // No invented restriction: an absent per-model fact is not a "no".
+    const silent = modelInfo({ ...catalog, vision: undefined }, true) as unknown as {
+      capabilities: { input: string[] }
+    }
+    expect(silent.capabilities.input).toEqual(["text", "image"])
+    // And the runtime's own refusal still wins over anything the catalogue says.
+    const refused = modelInfo({ ...catalog, vision: true }, false) as unknown as {
+      capabilities: { input: string[] }
+    }
+    expect(refused.capabilities.input).toEqual(["text"])
+  })
+})
+
+describe("the model options", () => {
+  test("only non-empty strings are read, and only these two", () => {
+    expect(providerOptions({ thinking: "high", mode: "auto-approve" })).toEqual({
+      thinking: "high",
+      mode: "auto-approve",
+    })
+    expect(providerOptions({ thinking: "", mode: 3 })).toEqual({})
+    expect(providerOptions(undefined)).toEqual({})
+    expect(providerOptions({ unrelated: "x" })).toEqual({})
+  })
+})
+
+describe("the language model's ingress", () => {
+  const prompt = userPrompt("hello")
+
+  test("a non-streaming request names the OpenCode settings to change", async () => {
+    const h = harness({ turns: [[{ text: "never" }]] })
+    const error = await instance(h)
+      .doGenerate({ prompt })
+      .then(
+        () => undefined,
+        (cause: unknown) => cause,
+      )
+    expect(String(error)).toContain("streams only")
+    expect(String(error)).toContain("agents.title.model")
+    expect(String(error)).toContain("agents.compaction.model")
+    expect(h.log()).toEqual([])
+    await h.dispose()
+  })
+
+  test("a request without its own headers is refused before any child", async () => {
+    const h = harness({ turns: [[{ text: "never" }]] })
+    const cases: Array<[Record<string, string>, string]> = [
+      [headers(h, { [SESSION_HEADER]: undefined }), "no OpenCode session id"],
+      [headers(h, { [KIND_HEADER]: undefined }), "no valid request kind"],
+      [headers(h, { [KIND_HEADER]: "nonsense" }), "no valid request kind"],
+      [headers(h, { [AGENT_HEADER]: undefined }), "no agent binding"],
+    ]
+    for (const [header, expected] of cases) {
+      expect(await refused(h, header, prompt)).toContain(expected)
+    }
+    expect(h.log()).toEqual([])
+    await h.dispose()
+  })
+
+  test("a non-primary kind is refused with the setting to change", async () => {
+    for (const [kind, setting] of [
+      ["title", "agents.title.model"],
+      ["compaction", "agents.compaction.model"],
+      ["generate", "the model of the caller"],
+    ] as const) {
+      const h = harness({ turns: [[{ text: "never" }]] })
+      const list = await collect((await instance(h).doStream({ prompt, headers: headers(h, { [KIND_HEADER]: kind }) })).stream)
+      const message = String(parts(list, "error")[0]?.error)
+      expect(message).toContain(setting)
+      expect(h.log()).toEqual([])
+      await h.dispose()
+    }
+  })
+
+  test("a served request runs on the selected model, thinking level and mode", async () => {
+    const h = harness({
+      turns: [[{ text: "hi there" }]],
+      models: [{ id: "test-model", name: "Test Model", thinking: ["low", "high"] }],
+    })
+    const list = await collect(
+      (
+        await instance(h).doStream({
+          prompt,
+          headers: headers(h),
+          providerOptions: { [PROVIDER_ID]: { thinking: "high", mode: "smart-approve" } },
+        })
+      ).stream,
+    )
+    expect(text(list)).toBe("hi there")
+    expect(parts(list, "stream-start").length).toBe(1)
+    const config = h.entries("config").map((entry) => [String(entry.configId), String(entry.value)])
+    expect(config).toContainEqual(["thinking", "high"])
+    expect(config).toContainEqual(["mode", "smart-approve"])
+    await h.dispose()
+  })
+
+  test("the provider's own mode option reaches the session", async () => {
+    // `accept-edits` is already the fake's effective mode when the session opens,
+    // so the only request that needs no write is the one that agrees with it: the
+    // rule is "write when the effective value differs", not "write every time".
+    for (const mode of ["ask", "accept-edits", "smart-approve", "auto-approve"] as const) {
+      const h = harness({
+        turns: [[{ text: "ok" }]],
+        models: [{ id: "test-model", name: "Test Model", thinking: ["low", "high"] }],
+      })
+      await collect(
+        (
+          await instance(h).doStream({
+            prompt,
+            headers: headers(h),
+            providerOptions: { [PROVIDER_ID]: { mode } },
+          })
+        ).stream,
+      )
+      const written = h
+        .entries("config")
+        .filter((entry) => entry.configId === "mode")
+        .map((entry) => String(entry.value))
+      expect(written).toEqual(mode === "accept-edits" ? [] : [mode])
+      await h.dispose()
+    }
+  })
+})
+
+describe("a failed discovery reports itself", () => {
+  test("a stopped discovery says nothing, so a teardown never reads as a failure", () => {
+    const stopped = new Error("vibe-agent: discovery was stopped")
+    expect(discoveryFailureLine(stopped, true)).toBeUndefined()
+  })
+
+  test("a real failure carries its cleanup cause on one line", () => {
+    const error = Object.assign(new Error("vibe-agent: discovery was stopped"), {
+      cause: new Error("EBUSY: resource busy or locked"),
+    })
+    const line = discoveryFailureLine(error, false)
+    expect(line).toContain("discovery.failed")
+    expect(line).toContain("EBUSY")
+  })
+
+  test("a value that is not an error is still reported", () => {
+    expect(discoveryFailureLine("the child refused", false)).toContain("the child refused")
+  })
+})
+
+describe("the spare waits for the refresh", () => {
+  test("a refresh that finished warms one child", async () => {
+    let warmed = 0
+    await Effect.runPromise(warmAfterRefresh(Effect.void, () => (warmed += 1)))
+    expect(warmed).toBe(1)
+  })
+
+  test("a refresh cut short by teardown warms nothing", async () => {
+    // The scope closes in reverse order, so the fork's interrupt runs while the discovery
+    // child is still being torn down. A finalizer would spawn a spare at that moment, beside
+    // the very child it must not overlap.
+    let started = 0
+    let warmed = 0
+    const refresh = Effect.sync(() => (started += 1)).pipe(Effect.andThen(Effect.never))
+    const fiber = Effect.runFork(warmAfterRefresh(refresh, () => (warmed += 1)))
+    // The interruption lands inside the refresh, not before it began.
+    await waitFor(() => (started > 0 ? true : undefined))
+    await Effect.runPromise(Fiber.interrupt(fiber))
+    expect(warmed).toBe(0)
+  })
+})
+
+/** A command domain that records the definitions the plugin adds, the way OpenCode's editor takes them. */
+function recordingCommands(): { readonly domain: CommandDomain; readonly added: CommandEntry[] } {
+  const added: CommandEntry[] = []
+  return {
+    added,
+    domain: {
+      transform: (callback) =>
+        Effect.sync(() => {
+          callback({ add: (entry) => added.push(entry) })
+          return { dispose: Effect.void }
+        }),
+    },
+  }
+}
+
+/** A session prompt that records what a command submitted. */
+function recordingPrompt(): { readonly submitter: CommandSubmitter; readonly submitted: CommandSubmission[] } {
+  const submitted: CommandSubmission[] = []
+  return {
+    submitted,
+    submitter: {
+      prompt: (input) =>
+        Effect.sync(() => {
+          submitted.push(input)
+        }),
+    },
+  }
+}
+
+describe("the Vibe commands", () => {
+  test.each([
+    ["compact", "", "/compact"],
+    ["compact", "  keep the API notes ", "/compact keep the API notes"],
+    ["help", "   ", "/help"],
+    ["log", "\t", "/log"],
+    ["mcp", "login flow", "/mcp login flow"],
+  ])("commandText(%p, %p) is %p", (name, args, text) => {
+    expect(commandText(name, args)).toBe(text)
+  })
+
+  test("the four commands OpenCode lacks, in Vibe's own order", () => {
+    expect(VIBE_COMMANDS.map((command) => command.name)).toEqual(["usage", "mcp", "reload", "log"])
+    // A description is what the command picker shows, so none may be blank.
+    expect(VIBE_COMMANDS.every((command) => command.description.length > 0)).toBe(true)
+  })
+
+  test("registerCommands adds one entry per command, as the picker lists them", async () => {
+    const { domain, added } = recordingCommands()
+    await Effect.runPromise(Effect.scoped(registerCommands(domain, { prompt: () => Effect.void })))
+    expect(added.map((entry) => entry.name)).toEqual(VIBE_COMMANDS.map((command) => `vibe-${command.name}`))
+    expect(added.map((entry) => entry.description)).toEqual(VIBE_COMMANDS.map((command) => command.description))
+  })
+
+  test("a command submits `/<name> <args>` into the invoking session, with the delivery unchanged", async () => {
+    // The user's own steer or queue choice is what reaches Vibe: a steered command cancels
+    // the running turn, a queued one waits its turn.
+    const { domain, added } = recordingCommands()
+    const { submitter, submitted } = recordingPrompt()
+    await Effect.runPromise(Effect.scoped(registerCommands(domain, submitter)))
+    const mcp = added.find((entry) => entry.name === "vibe-mcp")
+    if (mcp === undefined) throw new Error("vibe-mcp was not registered")
+    await Effect.runPromise(
+      mcp.execute({ sessionID: "session-1", prompt: { text: "  login flow " }, delivery: "steer" }),
+    )
+    expect(submitted).toEqual([{ sessionID: "session-1", text: "/mcp login flow", delivery: "steer" }])
+  })
+})
+
+describe("the inbox subscription", () => {
+  test("a cancellation is listened to beside the enqueue and the delivery change", () => {
+    // The three events are everything the host says about the inbox: an enqueue is a
+    // steer or a wake, a delivery change promotes a queued message into a steer, and a
+    // cancellation withdraws a steer the turn had recorded before Vibe started it, or a
+    // wake id no request carried yet (§3.5, §3.9). Nothing else reports a withdrawal, so
+    // a subscription without it leaves the turn to cancel for a message that is gone.
+    expect([...INBOX_EVENTS]).toEqual([
+      "session.inbox.enqueued",
+      "session.inbox.delivery.changed",
+      "session.inbox.cancelled",
+    ])
+  })
+})
+
+describe("the host-tool wiring", () => {
+  const SCRIPT = "C:/plugin/src/bridge.mjs"
+
+  test("a default-on option with no runtime disables the bridge and logs it", () => {
+    const wiring = wireBridge({ mode: "default" }, undefined, SCRIPT)
+    expect(wiring.bridge).toBeUndefined()
+    expect(wiring.disabled).toContain("hostTools.disabled")
+  })
+
+  test("the default attaches the bridge with its runtime and script, and no secret in the options", () => {
+    const wiring = wireBridge({ mode: "default" }, "C:/node/node.exe", SCRIPT)
+    expect(wiring.disabled).toBeUndefined()
+    // The generation's secret and the endpoint name are the bridge's own: they are never
+    // an option, so nothing can be handed a token that outlives the process that made it.
+    expect(wiring.bridge).toEqual({ binary: "C:/node/node.exe", script: SCRIPT })
+  })
+
+  test("off attaches nothing even when a runtime exists", () => {
+    const wiring = wireBridge({ mode: "off" }, "C:/node/node.exe", SCRIPT)
+    expect(wiring.bridge).toBeUndefined()
+    expect(wiring.disabled).toBeUndefined()
+  })
+
+  test("an explicit allowlist with no runtime is also only a disable", () => {
+    const wiring = wireBridge({ mode: "allow", tools: ["todowrite"] }, undefined, SCRIPT)
+    expect(wiring.bridge).toBeUndefined()
+    expect(wiring.disabled).toContain("hostTools.disabled")
+  })
+})
+
+describe("the placeholder a resolution failure registers", () => {
+  const OUTDATED = {
+    reason: "outdated" as const,
+    version: "3.1.4",
+    error: "vibe-agent: the runtime at C:/x/vibe-acp.exe reports version 3.1.4",
+  }
+
+  test("exactly one model, and its name says what happened", () => {
+    const models = placeholders(OUTDATED)
+    expect(models).toHaveLength(1)
+    expect(models[0]!.id).toBe(VIBE_OUTDATED)
+    expect(models[0]!.name).toContain("3.1.4")
+    expect(models[0]!.name).toContain("too old")
+    // No variants: there is nothing to select a reasoning level on.
+    expect(models[0]!.thinking).toEqual([])
+    const missing = placeholders({ reason: "missing", error: "vibe-agent: no runtime" })
+    expect(missing[0]!.id).toBe(VIBE_NOT_INSTALLED)
+    expect(missing[0]!.name).toContain("not installed")
+  })
+
+  test("a request to it answers with the command and stops, instead of failing", async () => {
+    // No headers, no generation, no session: the placeholder check runs before routing,
+    // which is why this cannot spawn anything even with a real runtime installed.
+    // SAFETY: this request never reaches a prompt render; the model id refuses first.
+    const result = await new VibeLanguageModel(VIBE_NOT_INSTALLED).doStream({ prompt: [] } as never)
+    const streamed: LanguageModelV3StreamPart[] = []
+    await result.stream.pipeTo(
+      new WritableStream({ write: (part) => void streamed.push(part) }),
+    )
+    expect(streamed[0]!.type).toBe("stream-start")
+    expect(streamed.map((part) => part.type)).toContain("text-delta")
+    const text = streamed
+      .filter((part): part is Extract<LanguageModelV3StreamPart, { type: "text-delta" }> => part.type === "text-delta")
+      .map((part) => part.delta)
+      .join("")
+    expect(text).toContain("uv tool install mistral-vibe")
+    expect(text).toContain("VIBE_ACP_PATH")
+    // SAFETY: the placeholder answer is one text block and one finish, in that order.
+    const finish = streamed.at(-1) as Extract<LanguageModelV3StreamPart, { type: "finish" }>
+    expect(finish.type).toBe("finish")
+    // Clean, not an error: `error` is what makes one surface show a failed step.
+    expect(finish.finishReason.unified).toBe("stop")
+  })
+
+  test("a real model id is untouched by the placeholder path", async () => {
+    // No headers and no live generation: the ordinary refusal, not a placeholder answer.
+    // SAFETY: the answer comes from the placeholder table, before any prompt is rendered.
+    const result = await new VibeLanguageModel("deepseek-v4-1-flash-1017").doStream({ prompt: [] } as never)
+    const types: string[] = []
+    await result.stream.pipeTo(new WritableStream({ write: (part) => void types.push(part.type) }))
+    expect(types).toContain("error")
+  })
+})

@@ -1,0 +1,370 @@
+diff --git a/tests/acp/test_initialize.py b/tests/acp/test_initialize.py
+index 43ffa12d..147f4767 100644
+--- a/tests/acp/test_initialize.py
++++ b/tests/acp/test_initialize.py
+@@ -49,3 +49,6 @@ async def test_initialize_advertises_logout() -> None:
+ 
+     wire = response.model_dump(mode="json", by_alias=True, exclude_none=True)
+     assert wire["agentCapabilities"]["auth"]["logout"] == {}
++    session_meta = wire["agentCapabilities"]["sessionCapabilities"]["_meta"]
++    assert session_meta["systemPrompt"] == {}
++    assert session_meta["sessionOnlyConfig"] is True
+diff --git a/tests/acp/test_model_option.py b/tests/acp/test_model_option.py
+index e4b039c7..794db5c0 100644
+--- a/tests/acp/test_model_option.py
++++ b/tests/acp/test_model_option.py
+@@ -122,3 +122,57 @@ async def test_the_thinking_option_uses_the_acp_thought_level_category(
+ 
+     options = {option.id: option for option in response.config_options or []}
+     assert options["thinking"].category == "thought_level"
++
++
++@pytest.mark.asyncio
++async def test_session_only_model_selection_does_not_mutate_config_toml(
++    config_dir: Path, tmp_path: Path
++) -> None:
++    _add_model(config_dir, "small", thinking_levels=["low", "high"])
++    config_file = config_dir / "config.toml"
++    before = tomllib.loads(config_file.read_text(encoding="utf-8")).get("active_model")
++    agent = _connected_agent()
++    response = await agent.new_session(cwd=str(tmp_path), mcp_servers=[])
++    try:
++        await agent.set_config_option(
++            config_id="model",
++            session_id=response.session_id,
++            value="small",
++            field_meta={"sessionOnly": True},
++        )
++        await agent.set_config_option(
++            config_id="thinking",
++            session_id=response.session_id,
++            value="high",
++            field_meta={"sessionOnly": True},
++        )
++        session = agent.sessions[response.session_id]
++        active = session.app_server.resources.config.current.active_model.alias
++        thinking = session.app_server.resources.config.current.active_model.thinking
++    finally:
++        await agent.close()
++
++    after = tomllib.loads(config_file.read_text(encoding="utf-8")).get("active_model")
++    assert active == "small"
++    assert thinking == "high"
++    assert after == before
++
++
++@pytest.mark.asyncio
++async def test_new_session_accepts_appended_system_prompt_without_skill_invocation(
++    tmp_path: Path,
++) -> None:
++    agent = _connected_agent()
++    note = "Host instructions: invoke /release-check only on explicit demand."
++    try:
++        response = await agent.new_session(
++            cwd=str(tmp_path),
++            mcp_servers=[],
++            field_meta={"systemPrompt": {"append": note}},
++        )
++        session = agent.sessions[response.session_id]
++        options = session.app_server._connection._session_options
++    finally:
++        await agent.close()
++
++    assert options.system_prompt_append == note
+diff --git a/vibe/acp/agent.py b/vibe/acp/agent.py
+index 905ebd66..889b1d87 100644
+--- a/vibe/acp/agent.py
++++ b/vibe/acp/agent.py
+@@ -683,6 +683,10 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+                     delete=SessionDeleteCapabilities(),
+                     list=SessionListCapabilities(),
+                     fork=SessionForkCapabilities(),
++                    field_meta={
++                        "systemPrompt": {},
++                        "sessionOnlyConfig": True,
++                    },
+                 ),
+             ),
+             protocol_version=PROTOCOL_VERSION,
+@@ -717,9 +721,14 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+         | None = None,
+         **kwargs: Any,
+     ) -> NewSessionResponse:
+-        del kwargs
++        system_prompt_append = _extract_system_prompt_append(kwargs)
+         return await self._finish_despite_cancel_request(
+-            self._new_session(cwd, additional_directories, mcp_servers)
++            self._new_session(
++                cwd,
++                additional_directories,
++                mcp_servers,
++                system_prompt_append=system_prompt_append,
++            )
+         )
+ 
+     async def _new_session(
+@@ -728,12 +737,15 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+         additional_directories: list[str] | None,
+         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
+         | None,
++        *,
++        system_prompt_append: str | None = None,
+     ) -> NewSessionResponse:
+         session = await self._create_session(
+             Path(cwd),
+             NewSessionIntent(),
+             workspace_roots=additional_directories,
+             mcp_servers=mcp_servers,
++            system_prompt_append=system_prompt_append,
+         )
+         modes, _ = self._mode_state(session)
+         self._send_usage_update(session)
+@@ -755,9 +767,15 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+         additional_directories: list[str] | None = None,
+         **kwargs: Any,
+     ) -> LoadSessionResponse | None:
+-        del kwargs
++        system_prompt_append = _extract_system_prompt_append(kwargs)
+         return await self._finish_despite_cancel_request(
+-            self._load_session(cwd, session_id, mcp_servers, additional_directories)
++            self._load_session(
++                cwd,
++                session_id,
++                mcp_servers,
++                additional_directories,
++                system_prompt_append=system_prompt_append,
++            )
+         )
+ 
+     async def _load_session(
+@@ -767,6 +785,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
+         | None,
+         additional_directories: list[str] | None,
++        *,
++        system_prompt_append: str | None = None,
+     ) -> LoadSessionResponse:
+         session = await self._create_session(
+             Path(cwd),
+@@ -774,6 +794,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+             acp_session_id=session_id,
+             workspace_roots=additional_directories,
+             mcp_servers=mcp_servers,
++            system_prompt_append=system_prompt_append,
+         )
+         await self._load_complete_history(session)
+         for update in replay_session_updates(session.app_server.state):
+@@ -795,6 +816,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+         workspace_roots: list[str] | None = None,
+         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
+         | None = None,
++        system_prompt_append: str | None = None,
+     ) -> AcpSession:
+         client_tool_handler = AcpClientToolHandler(self.client)
+         try:
+@@ -811,6 +833,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+                         workspace_roots=workspace_roots or [],
+                         disabled_tools=disabled_tools,
+                         mcp_servers=_project_acp_mcp_servers(mcp_servers or []),
++                        system_prompt_append=system_prompt_append,
+                     ),
+                     session=intent,
+                     client_tool_handler=client_tool_handler,
+@@ -1381,7 +1404,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+     async def set_config_option(
+         self, config_id: str, session_id: str, value: str | bool, **kwargs: Any
+     ) -> SetSessionConfigOptionResponse:
+-        del kwargs
++        session_only = _extract_session_only(kwargs)
+         session = self._get_session(session_id)
+         try:
+             match config_id, value:
+@@ -1393,10 +1416,14 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+                     # The app-server resolves the name, a catalog alias included,
+                     # and refuses a model it does not offer.
+                     await session.app_server.resources.config.write_model(
+-                        model_alias=model
++                        model_alias=model,
++                        session_only=session_only,
+                     )
+                 case "thinking", str(level) if level.strip():
+-                    await session.app_server.resources.config.set_thinking(level)
++                    await session.app_server.resources.config.set_thinking(
++                        level,
++                        session_only=session_only,
++                    )
+                 case "max_turns", str(raw):
+                     await session.app_server.resources.sessions.update_settings(
+                         max_turns=int(raw)
+@@ -1453,12 +1480,14 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+             raise InvalidRequestError(f"Invalid fork parameters: {exc}") from exc
+         except AppServerResponseError as exc:
+             raise InvalidRequestError(exc.error.message) from exc
++        system_prompt_append = _extract_system_prompt_append(kwargs)
+         child = await self._create_session(
+             Path(cwd),
+             ResumeSessionIntent(fork.state.session.id),
+             acp_session_id=fork.state.session.id,
+             workspace_roots=additional_directories,
+             mcp_servers=mcp_servers,
++            system_prompt_append=system_prompt_append,
+         )
+         modes, _ = self._mode_state(child)
+         self._send_usage_update(child)
+@@ -1477,9 +1506,15 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+         | None = None,
+         **kwargs: Any,
+     ) -> ResumeSessionResponse:
+-        del kwargs
++        system_prompt_append = _extract_system_prompt_append(kwargs)
+         return await self._finish_despite_cancel_request(
+-            self._resume_session(session_id, cwd, additional_directories, mcp_servers)
++            self._resume_session(
++                session_id,
++                cwd,
++                additional_directories,
++                mcp_servers,
++                system_prompt_append=system_prompt_append,
++            )
+         )
+ 
+     async def _resume_session(
+@@ -1489,6 +1524,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+         additional_directories: list[str] | None,
+         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
+         | None,
++        *,
++        system_prompt_append: str | None = None,
+     ) -> ResumeSessionResponse:
+         if session_id not in self.sessions:
+             session = await self._create_session(
+@@ -1497,6 +1534,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+                 acp_session_id=session_id,
+                 workspace_roots=additional_directories,
+                 mcp_servers=mcp_servers,
++                system_prompt_append=system_prompt_append,
+             )
+         else:
+             session = self._get_session(session_id)
+@@ -2174,6 +2212,31 @@ async def _serve_acp_agent(agent: VibeAcpAgent) -> None:
+         await agent.close()
+ 
+ 
++def _extract_system_prompt_append(kwargs: Mapping[str, Any]) -> str | None:
++    """Extracts client-supplied system instructions in append mode (#1703)."""
++    meta = kwargs.get("field_meta")
++    raw = (
++        kwargs.get("system_prompt")
++        or kwargs.get("systemPrompt")
++        or (meta.get("systemPrompt") if isinstance(meta, Mapping) else None)
++    )
++    if isinstance(raw, str):
++        return raw if raw.strip() else None
++    if isinstance(raw, Mapping):
++        append = raw.get("append")
++        if isinstance(append, str) and append.strip():
++            return append
++    return None
++
++
++def _extract_session_only(kwargs: Mapping[str, Any]) -> bool:
++    """Whether `session/set_config_option` requested session-scoped config (#1704)."""
++    if kwargs.get("session_only") is True or kwargs.get("sessionOnly") is True:
++        return True
++    meta = kwargs.get("field_meta")
++    return isinstance(meta, Mapping) and meta.get("sessionOnly") is True
++
++
+ def _terminate_server(server: asyncio.Task[None]) -> None:
+     server.cancel()
+     # A second cancellation stops an agent close that outlives its budget.
+diff --git a/vibe/app_server/_open_options.py b/vibe/app_server/_open_options.py
+index 2beb368a..6451a167 100644
+--- a/vibe/app_server/_open_options.py
++++ b/vibe/app_server/_open_options.py
+@@ -37,6 +37,7 @@ _KEPT_FIELDS = frozenset({
+     "trust_workspace",
+     "instructions",
+     "system_prompt",
++    "system_prompt_append",
+     "enabled_tools",
+     "disabled_tools",
+     "max_turns",
+diff --git a/vibe/app_server/_runtime.py b/vibe/app_server/_runtime.py
+index 1c558f1a..8fd60a95 100644
+--- a/vibe/app_server/_runtime.py
++++ b/vibe/app_server/_runtime.py
+@@ -2585,7 +2585,15 @@ class HarnessProcess:
+                         surface=client_surface(entrypoint),
+                         base=options.system_prompt or profile_prompt,
+                         loadable_skills=skills.model_payloads.keys(),
+-                        extra=active_profile.instructions,
++                        extra="\n\n".join(
++                            part
++                            for part in (
++                                active_profile.instructions,
++                                options.system_prompt_append,
++                            )
++                            if part
++                        )
++                        or None,
+                         sandbox_workspace=sandbox_workspace,
+                         sandbox_roots=sandbox_roots,
+                         project_instructions=self._project_instructions,
+diff --git a/vibe/app_server/_runtime_resources.py b/vibe/app_server/_runtime_resources.py
+index ad6b42e0..5cf86c58 100644
+--- a/vibe/app_server/_runtime_resources.py
++++ b/vibe/app_server/_runtime_resources.py
+@@ -132,6 +132,7 @@ class ConfigResource:
+         *,
+         model_alias: str | None = None,
+         reasoning_effort: ThinkingLevel | None = None,
++        session_only: bool = False,
+     ) -> RuntimeMutationStatus:
+         """Pick the model, and how hard it thinks, without waiting for idle.
+ 
+@@ -152,6 +153,7 @@ class ConfigResource:
+                     session_id=self._state.session_id,
+                     model_alias=model_alias,
+                     reasoning_effort=reasoning_effort,
++                    session_only=session_only,
+                 ),
+             ),
+         )
+@@ -181,8 +183,12 @@ class ConfigResource:
+         )
+         _raise_for_write(response)
+ 
+-    async def set_thinking(self, level: ThinkingLevel) -> RuntimeMutationStatus:
+-        return await self.write_model(reasoning_effort=level)
++    async def set_thinking(
++        self, level: ThinkingLevel, *, session_only: bool = False
++    ) -> RuntimeMutationStatus:
++        return await self.write_model(
++            reasoning_effort=level, session_only=session_only
++        )
+ 
+     async def reload(self, *, reload_runtime: bool = True) -> int:
+         client = await self._connection.connect()
+diff --git a/vibe/app_server/protocol.py b/vibe/app_server/protocol.py
+index 7d51581e..c1030cd7 100644
+--- a/vibe/app_server/protocol.py
++++ b/vibe/app_server/protocol.py
+@@ -479,6 +479,8 @@ class AgentConfig(ProtocolModel):
+     # Replaces Vibe's product prompt (or the active agent's own) only: Core's
+     # guidance still comes first, and project context and AGENTS.md follow.
+     system_prompt: str | None = None
++    # Appended after Vibe's product prompt without running slash-skill preprocessing.
++    system_prompt_append: str | None = None
+ 
+     @field_validator("cwd", "workdir")
+     @classmethod
+@@ -490,7 +492,7 @@ class AgentConfig(ProtocolModel):
+             raise ValueError("Session cwd must not be empty")
+         return value
+ 
+-    @field_validator("system_prompt")
++    @field_validator("system_prompt", "system_prompt_append")
+     @classmethod
+     def _reject_blank_system_prompt(cls, value: str | None) -> str | None:
+         # A blank one would silently fall back to the product prompt.

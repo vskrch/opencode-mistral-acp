@@ -1,0 +1,170 @@
+diff --git a/packages/core/src/aisdk.ts b/packages/core/src/aisdk.ts
+index 475b717a59..10e0cfca68 100644
+--- a/packages/core/src/aisdk.ts
++++ b/packages/core/src/aisdk.ts
+@@ -267,8 +267,16 @@ export const locationLayer = Layer.effect(
+     const outbound = yield* FetchHttpClient.Fetch
+     let sdkHooks: ((event: SDKEvent) => Effect.Effect<void> | void)[] = []
+     let languageHooks: ((event: LanguageEvent) => Effect.Effect<void> | void)[] = []
+-    const languages = new Map<string, LanguageModelV3>()
+-    const sdks = new Map<string, SDK>()
++    let caches = {
++      languages: new Map<string, LanguageModelV3>(),
++      sdks: new Map<string, SDK>(),
++    }
++    const resetCaches = () => {
++      caches = {
++        languages: new Map<string, LanguageModelV3>(),
++        sdks: new Map<string, SDK>(),
++      }
++    }
+     const functionIDs = new WeakMap<object, number>()
+     let nextFunctionID = 0
+     const cacheKey = (input: unknown) =>
+@@ -289,10 +297,12 @@ export const locationLayer = Layer.effect(
+         const scope = yield* Scope.Scope
+         let active = true
+         update([...hooks(), callback])
++        resetCaches()
+         const dispose = Effect.sync(() => {
+           if (!active) return
+           active = false
+           update(hooks().filter((item) => item !== callback))
++          resetCaches()
+         })
+         yield* Scope.addFinalizer(scope, dispose)
+         return { dispose }
+@@ -323,6 +333,7 @@ export const locationLayer = Layer.effect(
+       runSDK: (event) => run(sdkHooks, event),
+       runLanguage: (event) => run(languageHooks, event),
+       language: Effect.fn("AISDK.language")(function* (model) {
++        const activeCaches = caches
+         const key = cacheKey({
+           providerID: model.providerID,
+           canonical: model.canonical,
+@@ -334,7 +345,7 @@ export const locationLayer = Layer.effect(
+           body: model.body,
+           limit: model.limit,
+         })
+-        const existing = languages.get(key)
++        const existing = activeCaches.languages.get(key)
+         if (existing) return existing
+         if (!Provider.isAISDK(model.package))
+           return yield* new InitError({
+@@ -353,19 +364,19 @@ export const locationLayer = Layer.effect(
+           body: model.body,
+         })
+         const sdk =
+-          sdks.get(sdkKey) ??
++          activeCaches.sdks.get(sdkKey) ??
+           (yield* service.runSDK({ model, package: packageName, options }).pipe(initError(model.providerID))).sdk
+         if (!sdk)
+           return yield* new InitError({
+             providerID: model.providerID,
+             cause: new Error("No AISDK provider plugin returned an SDK"),
+           })
+-        sdks.set(sdkKey, sdk)
++        activeCaches.sdks.set(sdkKey, sdk)
+         const result = yield* service.runLanguage({ model, sdk, options }).pipe(initError(model.providerID))
+         const language = yield* Effect.sync(() => result.language ?? sdk.languageModel(model.modelID ?? model.id)).pipe(
+           initError(model.providerID),
+         )
+-        languages.set(key, language)
++        activeCaches.languages.set(key, language)
+         return language
+       }),
+       model: Effect.fn("AISDK.model")(function* (model) {
+@@ -850,7 +861,7 @@ function streamPartEvents(
+         StreamEvent.finish({
+           reason: finishReason(event.finishReason),
+           raw: event.finishReason.raw,
+-          usage: usage(event.usage),
++          usage: usage(event.usage, event.providerMetadata),
+           providerMetadata: providerMetadata(event.providerMetadata),
+         }),
+       ])
+@@ -886,8 +897,24 @@ function fragmentEnd(kind: Fragment, id: string, providerMetadata?: ProviderMeta
+     : StreamEvent.reasoningEnd({ id, providerMetadata })
+ }
+ 
+-function usage(input: Extract<LanguageModelV3StreamPart, { type: "finish" }>["usage"]): UsageInput | undefined {
++function contextTokensOf(meta: unknown): number | undefined {
++  if (!isRecord(meta)) return undefined
++  const direct = meta.contextTokens
++  if (typeof direct === "number" && Number.isFinite(direct) && direct >= 0) return direct
++  for (const entry of Object.values(meta)) {
++    if (!isRecord(entry)) continue
++    const nested = entry.contextTokens
++    if (typeof nested === "number" && Number.isFinite(nested) && nested >= 0) return nested
++  }
++  return undefined
++}
++
++function usage(
++  input: Extract<LanguageModelV3StreamPart, { type: "finish" }>["usage"],
++  meta?: unknown,
++): UsageInput | undefined {
+   const output = {
++    contextTokens: contextTokensOf(meta),
+     inputTokens: input.inputTokens.total,
+     nonCachedInputTokens: input.inputTokens.noCache,
+     cacheReadInputTokens: input.inputTokens.cacheRead,
+diff --git a/packages/core/test/aisdk.test.ts b/packages/core/test/aisdk.test.ts
+index 623a0f7957..ded93aa3bf 100644
+--- a/packages/core/test/aisdk.test.ts
++++ b/packages/core/test/aisdk.test.ts
+@@ -1270,3 +1270,54 @@ it.effect("falls back to the status alone for malformed response bodies", () =>
+     expect(error.message).toBe("Provider request failed with HTTP 502")
+   }),
+ )
++
++it.effect("invalidates cached SDKs and language models when sdk hooks register or dispose (#67116)", () =>
++  Effect.gen(function* () {
++    const aisdk = yield* AISDK.Service
++    let gen = 1
++    const firstReg = yield* aisdk.hook.sdk((event) => {
++      event.sdk = { languageModel: () => streamModel([]), gen }
++    })
++    const m1 = yield* aisdk.language(model("custom-acp"))
++    expect(m1).toBe(yield* aisdk.language(model("custom-acp")))
++
++    gen = 2
++    yield* firstReg.dispose
++    yield* aisdk.hook.sdk((event) => {
++      event.sdk = { languageModel: () => streamModel([]), gen }
++    })
++    const m2 = yield* aisdk.language(model("custom-acp"))
++    expect(m2).not.toBe(m1)
++  }),
++)
++
++it.effect("preserves contextTokens from providerMetadata on finish usage (#67166)", () =>
++  Effect.gen(function* () {
++    const aisdk = yield* AISDK.Service
++    yield* aisdk.hook.sdk((event) => {
++      event.sdk = {
++        languageModel: () =>
++          streamModel([
++            { type: "stream-start", warnings: [] },
++            {
++              type: "finish",
++              finishReason: { unified: "stop", raw: "end_turn" },
++              usage,
++              providerMetadata: { "vibe-agent": { contextTokens: 10_832 } },
++            },
++          ]),
++      }
++    })
++    const resolved = yield* aisdk.model(model("@opencode/vibe-agent"))
++    const events = Array.from(
++      yield* ai
++        .stream(ai.request({ model: resolved, prompt: "hi" }))
++        .pipe(Stream.runCollect, Effect.provide(client)),
++    )
++    const finished = events.find((event) => event.type === "finish")
++    expect(finished?.type).toBe("finish")
++    if (finished?.type === "finish") {
++      expect(finished.usage?.contextTokens).toBe(10_832)
++    }
++  }),
++)
