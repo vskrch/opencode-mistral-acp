@@ -71,22 +71,31 @@ index e4b039c7..794db5c0 100644
 +        await agent.close()
 +
 +    assert options.system_prompt_append == note
+diff --git a/tests/app_server/test_protocol_models.py b/tests/app_server/test_protocol_models.py
+index 9c729609..7505075f 100644
+--- a/tests/app_server/test_protocol_models.py
++++ b/tests/app_server/test_protocol_models.py
+@@ -389,6 +389,7 @@ def test_session_start_wraps_vibe_configuration_in_agent_config() -> None:
+             "mcpServers": [],
+             "terminalKey": None,
+             "systemPrompt": None,
++            "systemPromptAppend": None,
+         },
+         "historyLimit": 100,
+         "idempotencyKey": None,
 diff --git a/vibe/acp/agent.py b/vibe/acp/agent.py
-index 905ebd66..889b1d87 100644
+index 905ebd66..c6aaf694 100644
 --- a/vibe/acp/agent.py
 +++ b/vibe/acp/agent.py
-@@ -683,6 +683,10 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+@@ -683,6 +683,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                      delete=SessionDeleteCapabilities(),
                      list=SessionListCapabilities(),
                      fork=SessionForkCapabilities(),
-+                    field_meta={
-+                        "systemPrompt": {},
-+                        "sessionOnlyConfig": True,
-+                    },
++                    field_meta={"systemPrompt": {}, "sessionOnlyConfig": True},
                  ),
              ),
              protocol_version=PROTOCOL_VERSION,
-@@ -717,9 +721,14 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+@@ -717,9 +718,14 @@ class VibeAcpAgent(UnsupportedAgentMethods):
          | None = None,
          **kwargs: Any,
      ) -> NewSessionResponse:
@@ -103,7 +112,7 @@ index 905ebd66..889b1d87 100644
          )
  
      async def _new_session(
-@@ -728,12 +737,15 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+@@ -728,12 +734,15 @@ class VibeAcpAgent(UnsupportedAgentMethods):
          additional_directories: list[str] | None,
          mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
          | None,
@@ -119,7 +128,7 @@ index 905ebd66..889b1d87 100644
          )
          modes, _ = self._mode_state(session)
          self._send_usage_update(session)
-@@ -755,9 +767,15 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+@@ -755,9 +764,15 @@ class VibeAcpAgent(UnsupportedAgentMethods):
          additional_directories: list[str] | None = None,
          **kwargs: Any,
      ) -> LoadSessionResponse | None:
@@ -137,7 +146,7 @@ index 905ebd66..889b1d87 100644
          )
  
      async def _load_session(
-@@ -767,6 +785,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+@@ -767,6 +782,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
          mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
          | None,
          additional_directories: list[str] | None,
@@ -146,7 +155,7 @@ index 905ebd66..889b1d87 100644
      ) -> LoadSessionResponse:
          session = await self._create_session(
              Path(cwd),
-@@ -774,6 +794,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+@@ -774,6 +791,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
              acp_session_id=session_id,
              workspace_roots=additional_directories,
              mcp_servers=mcp_servers,
@@ -154,7 +163,7 @@ index 905ebd66..889b1d87 100644
          )
          await self._load_complete_history(session)
          for update in replay_session_updates(session.app_server.state):
-@@ -795,6 +816,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+@@ -795,6 +813,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
          workspace_roots: list[str] | None = None,
          mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
          | None = None,
@@ -162,7 +171,7 @@ index 905ebd66..889b1d87 100644
      ) -> AcpSession:
          client_tool_handler = AcpClientToolHandler(self.client)
          try:
-@@ -811,6 +833,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+@@ -811,6 +830,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                          workspace_roots=workspace_roots or [],
                          disabled_tools=disabled_tools,
                          mcp_servers=_project_acp_mcp_servers(mcp_servers or []),
@@ -170,7 +179,7 @@ index 905ebd66..889b1d87 100644
                      ),
                      session=intent,
                      client_tool_handler=client_tool_handler,
-@@ -1381,7 +1404,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+@@ -1381,7 +1401,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
      async def set_config_option(
          self, config_id: str, session_id: str, value: str | bool, **kwargs: Any
      ) -> SetSessionConfigOptionResponse:
@@ -179,24 +188,22 @@ index 905ebd66..889b1d87 100644
          session = self._get_session(session_id)
          try:
              match config_id, value:
-@@ -1393,10 +1416,14 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+@@ -1393,10 +1413,12 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                      # The app-server resolves the name, a catalog alias included,
                      # and refuses a model it does not offer.
                      await session.app_server.resources.config.write_model(
 -                        model_alias=model
-+                        model_alias=model,
-+                        session_only=session_only,
++                        model_alias=model, session_only=session_only
                      )
                  case "thinking", str(level) if level.strip():
 -                    await session.app_server.resources.config.set_thinking(level)
 +                    await session.app_server.resources.config.set_thinking(
-+                        level,
-+                        session_only=session_only,
++                        level, session_only=session_only
 +                    )
                  case "max_turns", str(raw):
                      await session.app_server.resources.sessions.update_settings(
                          max_turns=int(raw)
-@@ -1453,12 +1480,14 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+@@ -1453,12 +1475,14 @@ class VibeAcpAgent(UnsupportedAgentMethods):
              raise InvalidRequestError(f"Invalid fork parameters: {exc}") from exc
          except AppServerResponseError as exc:
              raise InvalidRequestError(exc.error.message) from exc
@@ -211,7 +218,7 @@ index 905ebd66..889b1d87 100644
          )
          modes, _ = self._mode_state(child)
          self._send_usage_update(child)
-@@ -1477,9 +1506,15 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+@@ -1477,9 +1501,15 @@ class VibeAcpAgent(UnsupportedAgentMethods):
          | None = None,
          **kwargs: Any,
      ) -> ResumeSessionResponse:
@@ -229,7 +236,7 @@ index 905ebd66..889b1d87 100644
          )
  
      async def _resume_session(
-@@ -1489,6 +1524,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+@@ -1489,6 +1519,8 @@ class VibeAcpAgent(UnsupportedAgentMethods):
          additional_directories: list[str] | None,
          mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
          | None,
@@ -238,7 +245,7 @@ index 905ebd66..889b1d87 100644
      ) -> ResumeSessionResponse:
          if session_id not in self.sessions:
              session = await self._create_session(
-@@ -1497,6 +1534,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
+@@ -1497,6 +1529,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
                  acp_session_id=session_id,
                  workspace_roots=additional_directories,
                  mcp_servers=mcp_servers,
@@ -246,7 +253,7 @@ index 905ebd66..889b1d87 100644
              )
          else:
              session = self._get_session(session_id)
-@@ -2174,6 +2212,31 @@ async def _serve_acp_agent(agent: VibeAcpAgent) -> None:
+@@ -2174,6 +2207,31 @@ async def _serve_acp_agent(agent: VibeAcpAgent) -> None:
          await agent.close()
  
  
@@ -312,7 +319,7 @@ index 1c558f1a..8fd60a95 100644
                          sandbox_roots=sandbox_roots,
                          project_instructions=self._project_instructions,
 diff --git a/vibe/app_server/_runtime_resources.py b/vibe/app_server/_runtime_resources.py
-index ad6b42e0..5cf86c58 100644
+index ad6b42e0..7ffff24a 100644
 --- a/vibe/app_server/_runtime_resources.py
 +++ b/vibe/app_server/_runtime_resources.py
 @@ -132,6 +132,7 @@ class ConfigResource:
@@ -331,7 +338,7 @@ index ad6b42e0..5cf86c58 100644
                  ),
              ),
          )
-@@ -181,8 +183,12 @@ class ConfigResource:
+@@ -181,8 +183,10 @@ class ConfigResource:
          )
          _raise_for_write(response)
  
@@ -340,9 +347,7 @@ index ad6b42e0..5cf86c58 100644
 +    async def set_thinking(
 +        self, level: ThinkingLevel, *, session_only: bool = False
 +    ) -> RuntimeMutationStatus:
-+        return await self.write_model(
-+            reasoning_effort=level, session_only=session_only
-+        )
++        return await self.write_model(reasoning_effort=level, session_only=session_only)
  
      async def reload(self, *, reload_runtime: bool = True) -> int:
          client = await self._connection.connect()
