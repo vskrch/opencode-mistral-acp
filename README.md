@@ -4,6 +4,8 @@ Integrated Mistral Vibe ACP provider for [OpenCode](https://github.com/anomalyco
 
 See [`docs/EVALUATION_AND_PLAN.md`](docs/EVALUATION_AND_PLAN.md) for the full issue evaluation, fix matrix, and optimization breakdown.
 
+See [`docs/SETUP_SPEC.md`](docs/SETUP_SPEC.md) for running this plugin on a patched `vibe-acp` that carries the mistral-vibe #1703 and #1704 fixes. It has architecture diagrams of the setup before, what was needed, what changed and how it runs, plus rebuild steps, upgrade notes and rollback.
+
 ## Local-Only Quick Start (No Global Pollution)
 
 ```sh

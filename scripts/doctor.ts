@@ -37,11 +37,17 @@ function opencodeVersion(): string | undefined {
 
 async function initializeWithTimeout(client: AcpClient): Promise<DoctorReport["acpCapabilities"]> {
   let timer: ReturnType<typeof setTimeout> | undefined
+  const init = client.initialize()
+  // Prevent unhandled late rejection if timeout wins and finally closes the client.
+  init.catch(() => {})
   try {
     return await Promise.race([
-      client.initialize(),
+      init,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`vibe-acp initialize timed out after ${INIT_TIMEOUT_MS}ms`)), INIT_TIMEOUT_MS)
+        timer = setTimeout(
+          () => reject(new Error(`vibe-acp initialize timed out after ${INIT_TIMEOUT_MS}ms`)),
+          INIT_TIMEOUT_MS,
+        )
         timer.unref?.()
       }),
     ])
